@@ -5,7 +5,10 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 import base64
 from email import message_from_bytes
+from llm_pipeline import analyze_email
 from email.policy import default
+from notion_agent import add_email_to_notion
+from debug import create_debug_file
 import re
 import os
 import json
@@ -61,20 +64,51 @@ SCOPES = [
 
 
 def get_gmail_service():
-    """Shows basic usage of the Gmail API.
-    Lists the user's Gmail labels.
+    """Authentication and gmail service.
     """
     creds = None
+
+    # Check if credentials.json exists
+    if not os.path.exists("credentials.json"):
+        raise FileNotFoundError(
+            "credentials.json not found! Please follow these steps:\n"
+            "1. Go to https://console.cloud.google.com/\n"
+            "2. Enable Gmail API\n"
+            "3. Create OAuth 2.0 credentials (Desktop application)\n"
+            "4. Download and save as 'credentials.json' in this directory"
+        )
+
     if os.path.exists("token.json"):
-        creds = Credentials.from_authorized_user_file("token.json", SCOPES)
+        try:
+            creds = Credentials.from_authorized_user_file("token.json", SCOPES)
+        except Exception as e:
+            print(f"Error loading existing token: {e}")
+            # Remove invalid token file
+            if os.path.exists("token.json"):
+                os.remove("token.json")
+            creds = None
+
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+            except Exception as e:
+                print(f"Token refresh failed: {e}")
+                print("Removing expired token and re-authenticating...")
+                if os.path.exists("token.json"):
+                    os.remove("token.json")
+                creds = None
+
+        if not creds:
+            print("Starting OAuth flow...")
+            print("A browser window will open for Gmail authentication.")
             flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
             creds = flow.run_local_server(port=0)
+
+        # Save the credentials for the next run
         with open("token.json", "w") as token:
             token.write(creds.to_json())
+        print("Authentication successful! Token saved.")
 
     service = build("gmail", "v1", credentials=creds)
     return service
@@ -328,7 +362,6 @@ def fetch_emails(service, max_results=10):
         print("No emails found.")
         return []
 
-    email_data_list = []
     debug_file_created = False  # Track if we've created a debug file
     latest_id_this_run = None  # Track the latest ID processed in this run
 
@@ -385,7 +418,18 @@ def fetch_emails(service, max_results=10):
                 "body_source": body_source,  # "plain_text" or "html_cleaned"
                 "attachments": attachments,
             }
-            email_data_list.append(email_data)
+            print(
+                f"Processing email ID: {email_data['id']} | Subject: {email_data['subject']}"
+            )
+            # --- THIS IS THE NEW INTEGRATION ---
+            analysis_result = analyze_email(email_data["body"])
+
+            if analysis_result and analysis_result.is_actionable:
+                add_email_to_notion(analysis_result, email_data)
+                print(analysis_result)
+                # Here, you would eventually send this structured data to Notion
+            elif analysis_result:
+                print(f"  > NOT ACTIONABLE | Summary: {analysis_result.summary}")
             if latest_id_this_run == None:
                 latest_id_this_run = msg_info["id"]  # Track the latest ID processed
             print(f"Processed email: {subject} (ID: {msg_info['id']})")
@@ -394,147 +438,28 @@ def fetch_emails(service, max_results=10):
 
     # Update the latest processed email ID if we processed any emails
     if latest_id_this_run:
-        write_last_id(latest_id_this_run)
+        # write_last_id(latest_id_this_run)
         print(f"Successfully processed {len(email_data_list)} new emails.")
     else:
         print("No new emails to process.")
 
-    return email_data_list
 
-
-def create_debug_file(
-    mime_msg, email_id, sender, subject, date, final_body, body_source, attachments
-):
-    """
-    Creates a debug file with all raw email data for troubleshooting.
-    """
-    debug_filename = f"debug_email_{email_id}.txt"
-
-    with open(debug_filename, "w", encoding="utf-8") as f:
-        f.write("=" * 80 + "\n")
-        f.write("EMAIL DEBUG INFORMATION\n")
-        f.write("=" * 80 + "\n\n")
-
-        # Basic email info
-        f.write("BASIC EMAIL INFO:\n")
-        f.write("-" * 40 + "\n")
-        f.write(f"Email ID: {email_id}\n")
-        f.write(f"Sender: {sender}\n")
-        f.write(f"Subject: {subject}\n")
-        f.write(f"Date: {date}\n")
-        f.write(f"Body Source: {body_source}\n")
-        f.write(
-            f"Final Body Length: {len(final_body) if final_body else 0} characters\n\n"
-        )
-
-        # All headers
-        f.write("ALL EMAIL HEADERS:\n")
-        f.write("-" * 40 + "\n")
-        for header_name, header_value in mime_msg.items():
-            f.write(f"{header_name}: {header_value}\n")
-        f.write("\n")
-
-        # Raw body parts analysis
-        f.write("RAW BODY PARTS ANALYSIS:\n")
-        f.write("-" * 40 + "\n")
-
-        body_plain_raw = None
-        body_html_raw = None
-
-        for i, part in enumerate(mime_msg.walk()):
-            f.write(f"\n--- PART {i} ---\n")
-            f.write(f"Content-Type: {part.get_content_type()}\n")
-            f.write(
-                f"Content-Disposition: {part.get('Content-Disposition', 'Not set')}\n"
-            )
-            f.write(f"Filename: {part.get_filename() or 'No filename'}\n")
-            f.write(f"Charset: {part.get_content_charset() or 'Not specified'}\n")
-
-            # Check if this is an attachment
-            is_attachment = (
-                part.get_filename()
-                and part.get("Content-Disposition")
-                and "attachment" in part.get("Content-Disposition")
-            )
-            f.write(f"Is Attachment: {is_attachment}\n")
-
-            if not is_attachment:
-                try:
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        content_type = part.get_content_type()
-                        if content_type == "text/plain":
-                            body_plain_raw = payload.decode(
-                                part.get_content_charset() or "utf-8", errors="ignore"
-                            )
-                            f.write(f"Plain Text Content :\n{body_plain_raw}...\n")
-                        elif content_type == "text/html":
-                            body_html_raw = payload.decode(
-                                part.get_content_charset() or "utf-8", errors="ignore"
-                            )
-                            f.write(f"HTML Content :\n{body_html_raw}...\n")
-                        else:
-                            f.write(f"Other Content Type: {content_type}\n")
-                            f.write(f"Content :\n{payload}...\n")
-                except Exception as e:
-                    f.write(f"Error reading part: {e}\n")
-
-        # Final processed body
-        f.write("\n" + "=" * 80 + "\n")
-        f.write("FINAL PROCESSED BODY:\n")
-        f.write("=" * 80 + "\n")
-        if final_body:
-            f.write(final_body)
-        else:
-            f.write("No body content extracted")
-
-        # Attachments info
-        f.write("\n\n" + "=" * 80 + "\n")
-        f.write("ATTACHMENTS INFORMATION:\n")
-        f.write("=" * 80 + "\n")
-        if attachments:
-            for i, attachment in enumerate(attachments):
-                f.write(f"\nAttachment {i+1}:\n")
-                f.write(f"  Original Filename: {attachment['original_filename']}\n")
-                f.write(f"  Saved Filename: {attachment['saved_filename']}\n")
-                f.write(f"  Content Type: {attachment['content_type']}\n")
-                f.write(f"  Size: {attachment['size']} bytes\n")
-        else:
-            f.write("No attachments found")
-
-        # Raw email structure
-        f.write("\n\n" + "=" * 80 + "\n")
-        f.write("EMAIL STRUCTURE SUMMARY:\n")
-        f.write("=" * 80 + "\n")
-        f.write(f"Total parts: {len(list(mime_msg.walk()))}\n")
-        f.write(f"Has plain text: {body_plain_raw is not None}\n")
-        f.write(f"Has HTML: {body_html_raw is not None}\n")
-        f.write(f"Has attachments: {len(attachments) > 0}\n")
-        f.write(f"Body source used: {body_source}\n")
-
-    print(f"Debug file created: {debug_filename}")
-
-
-# --- MODULE 3: SCHEDULER & MAIN JOB ---
 def check_emails_job():
-    """The main job to be scheduled."""
+    """Job to process start processing all the unread emails."""
+    try:
+        # Authenticate once at the start
+        print("Authenticating with Gmail...")
+        get_gmail_service()
+        print("Initial authentication successful.")
+    except FileNotFoundError as e:
+        print(f"❌ Authentication failed: {e}")
+        print("\nPlease set up Gmail API credentials first.")
+        sys.exit(1)
+    except Exception as e:
+        print(f"❌ Authentication failed: {e}")
+        print("\nPlease check your credentials and try again.")
+        sys.exit(1)
     print("Running email check job...")
     service = get_gmail_service()
     print("service fetched")
-    emails = fetch_emails(service, max_results=10)  # Process up to 10 emails per run
-    # if emails:
-    #     # Later, this will be: llm_pipeline(emails)
-    #     for email in emails:
-    #         print(f"Found email: {email['subject']}")
-    #         if email["attachments"]:
-    #             print(f"  Attachments: {len(email['attachments'])}")
-    #             for attachment in email["attachments"]:
-    #                 print(
-    #                     f"    - {attachment['original_filename']} -> {attachment['saved_filename']} ({attachment['size']} bytes)"
-    #                 )
-
-    #         # Display body information
-    #         print(f"  Body source: {email['body_source']}")
-    #         print(f"  Body content: {email['body']}...")
-    # else:
-    #     print("No new emails to process.")
+    fetch_emails(service, max_results=10)
